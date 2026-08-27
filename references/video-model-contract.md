@@ -1,75 +1,135 @@
-# 视频模型直传契约
+# 宿主智能体视频输入契约
 
-本 Skill 的脚本输出是 JSON。它描述两件不同的事实：
+## 1. 目标
 
-1. 本地或远程视频是否准备成功。
-2. 原始视频是否真正进入了视频模型请求，并且模型是否返回了结果。
+本 Skill 的职责是把一个本地原始视频交给**宿主智能体已经配置好的视频模型**。它不是模型客户端，不保存也不读取模型名、接口地址、API Key 或上传凭证。
 
-## 成功条件
+整个链路必须是：
 
-只有同时满足下列条件，智能体才可以使用模型结果做口语评价：
+    本地视频文件
+      → read_video 工具
+      → 原生多模态 DataBlock
+      → 宿主格式化器
+      → provider-native 视频字段（例如 video_url）
+      → 宿主已有的视频模型
 
-```json
-{
-  "ok": true,
-  "video_sent": true,
-  "transport": {
-    "input_type": "video_url",
-    "model_response_received": true
-  },
-  "model_response": {
-    "text": "非空"
-  }
-}
-```
+## 2. 标准工具结果
 
-`video_sent=true` 表示接口已成功接受包含 `video_url` 的请求；`model_response.text` 是视频模型返回给智能体的可读结果。脚本不会把路径存在、文件下载完成或 dry-run 误记为发送成功。
+统一工具名建议为 read_video，输入为一个本地视频绝对路径：
 
-## 传输方式
+    {
+      "file_path": "C:/videos/candidate.mp4"
+    }
 
-| `transport.mode` | 含义 |
-|---|---|
-| `inline_data_url` | 原始视频直接编码为 Base64 Data URL，放进 `video_url.url` |
-| `temporary_oss` | 原始视频先上传到百炼临时 OSS，再把 `oss://` 地址放进 `video_url.url` |
-| `remote_url` | 已有公网视频 URL 或百炼 `oss://` URL，直接作为 `video_url.url` |
+工具必须返回一个原生视频数据块，不能只返回文件路径文字：
 
-无论是哪种方式，模型输入类型都必须是 `video_url`。本契约不接受“只生成帧”“只提取音频”作为成功替代。
+    {
+      "type": "data",
+      "source": {
+        "type": "url",
+        "url": "file:///C:/videos/candidate.mp4",
+        "media_type": "video/mp4"
+      },
+      "name": "candidate.mp4"
+    }
 
-## 输入记录
+字段要求：
 
-本地视频成功时，`video` 至少包含：
+| 字段 | 要求 |
+| --- | --- |
+| type | 必须是 data，表示二进制多模态数据 |
+| source.type | 可以是 url；本地适配器使用 file:// URI |
+| source.url | 指向原始视频文件，不能指向抽取帧或 WAV |
+| source.media_type | 必须是 video/*，例如 video/mp4 |
+| name | 原始文件名，可选但建议保留 |
 
-- `kind=local_file`
-- 绝对路径 `path`
-- `mime_type`
-- `size_bytes`
-- `sha256`
+宿主也可以把 source 转成 base64，但必须对应**完整原始视频**，不能是帧或音频片段。
 
-远程视频只记录来源类型，不在普通输出中打印临时 OSS 地址，避免把可访问资源链接扩散到日志。
+## 3. 标准 JSON 检查器
 
-## 失败记录
+在没有特定运行时适配器时，可运行：
 
-失败时必须保留：
+    python "<skill-dir>/scripts/read_video_block.py" "<视频绝对路径>"
 
-```json
-{
-  "ok": false,
-  "video_sent": false,
-  "error": {
-    "code": "missing_api_key",
-    "message": "可执行的原因"
-  }
-}
-```
+该脚本只做本地路径、扩展名、大小和标准数据块检查，并输出 JSON。它不访问任何模型服务。其成功含义是“视频块已准备好”，不是“模型已收到”。
 
-常见错误代码：
+示例成功输出：
 
-- `video_not_found`：本地视频不存在。
-- `unsupported_video_type`：扩展名不是脚本支持的视频格式。
-- `missing_api_key`：没有配置 `DASHSCOPE_API_KEY`。
-- `inline_video_too_large`：指定了 inline，但 Base64 Data URL 超过接口限制。
-- `invalid_upload_policy`：临时上传凭证不完整。
-- `provider_http_error`：上传或调用模型接口返回 4xx/5xx。
-- `empty_model_response`：接口成功但没有可读的模型文本。
+    {
+      "ok": true,
+      "video_block": {
+        "type": "data",
+        "source": {
+          "type": "url",
+          "url": "file:///C:/videos/candidate.mp4",
+          "media_type": "video/mp4"
+        },
+        "name": "candidate.mp4"
+      },
+      "handoff": {
+        "status": "ready_for_native_multimodal_forward",
+        "original_file": true,
+        "must_preserve_block": true
+      }
+    }
 
-任何失败都不能继续给出依赖视频真实画面、音频、发音或停顿的评分。
+如果运行时只能把这个 JSON 当作文本消息，那么它仍然不能读视频；必须使用运行时原生 DataBlock/多模态结果接口。
+
+## 4. 宿主运行时责任
+
+宿主在接到 DataBlock 后必须：
+
+1. 保留对象类型和 video/* MIME 类型；
+2. 将本地 file:// 引用读取、编码或上传为 provider 能访问的输入；
+3. 把它放进下一次模型请求的多模态内容中；
+4. 保留实际请求或模型事件作为“已转发”证据；
+5. 将模型返回结果交回当前智能体。
+
+以下情况均不能算成功：
+
+- 只把路径写进提示词；
+- 只返回文件名、大小或哈希；
+- 只生成图片帧、音频或文字转写；
+- 工具结果被字符串化后没有恢复成多模态块；
+- 当前模型不接受视频；
+- 没有模型返回结果。
+
+## 5. AgentScope 映射
+
+本 Skill 的 scripts/agentscope_read_video.py 提供 ReadVideo(ToolBase)。为兼容 Windows 本地路径，它把完整原始文件嵌入 Base64Source 后返回：
+
+    DataBlock(
+        source=Base64Source(
+            data="完整原始 MP4 的 Base64",
+            media_type="video/mp4",
+        ),
+        name="candidate.mp4",
+    )
+
+这里的 Base64 是完整原始 MP4，不是抽取帧或音频。将它放入 AgentScope 的 Toolkit 后，AgentScope 的 DashScope formatter 会把它转换为原始视频的 video_url 数据输入。该过程复用宿主已经创建的模型对象和凭证；适配器本身不接触模型参数。
+
+## 6. 状态与证据
+
+建议宿主分别记录下面三个状态，不能合并成一个模糊的“成功”：
+
+    {
+      "video_block_created": true,
+      "video_forwarded_to_model": true,
+      "model_response_received": true
+    }
+
+只有三个状态都为 true 时，才允许使用视频画面、原始音频、发音和停顿证据进行口语评分。
+
+## 7. 错误代码
+
+| 错误代码 | 含义 |
+| --- | --- |
+| path_not_absolute | 输入路径不是绝对路径 |
+| video_not_found | 本地文件不存在 |
+| path_is_directory | 输入是目录 |
+| empty_video | 文件大小为 0 |
+| unsupported_video_type | 扩展名不是支持的视频类型 |
+| host_multimodal_handoff_missing | 宿主只能返回文字/JSON，不能返回原生多模态块 |
+| model_video_input_not_supported | 宿主当前模型没有视频输入类型 |
+| video_not_forwarded | 视频块生成了，但未进入下一次模型请求 |
+| model_response_not_received | 模型未返回可用结果 |

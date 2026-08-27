@@ -1,176 +1,183 @@
 ---
 name: english-oral-video-assessment
-description: "Use when an agent must send an original interview video to a video-capable model and evaluate English speaking performance from the model's returned video-and-audio understanding. This skill uses a direct video-model bridge; it does not replace the video with extracted frames, WAV files, or RMS statistics."
+description: "Use when an agent must pass an original interview video as native multimodal input to its already configured video-capable model and then assess English speaking. Provides a portable read_video handoff and runtime adapters; it does not own provider credentials or model settings."
 ---
 
-# 英语口语视频直传评估
+# 英语口语视频评估：把原始视频交给宿主模型
 
-## 这项 Skill 真正解决什么问题
+## 这项 Skill 解决什么问题
 
-当前 Pi 的普通 `Read`/`@file` 通道只能把图片作为原生视觉附件交给当前模型，不能因为安装了 Skill 就凭空增加 MP4 输入类型。因此本 Skill 使用一个明确的视频模型桥接器：
+有些智能体能处理文字和图片，但不会把本地 MP4 作为**视频输入块**交给自己已经配置好的视频模型。本 Skill 补上的是这一段传递链：
 
-```text
-Pi 智能体
-  → scripts/send_video_to_model.py
-  → 百炼 Qwen3.5-Omni（原始 MP4 作为 video_url）
-  → 模型返回的画面+音频理解结果
-  → Pi 智能体整理口语评估
-```
+    智能体发现视频
+      → read_video 工具返回原始视频 DataBlock
+      → 宿主运行时保留 DataBlock，并转换成自己的视频输入格式
+      → 宿主智能体已经配置好的视频模型读取画面和原始音频
+      → 智能体根据模型返回结果做口语评估
 
-脚本的成功状态只在视频请求真正被视频模型接口接受、并且接口返回模型结果后成立。文件路径、下载成功、文件大小、脚本启动成功，都不能单独证明模型看过视频。
+本 Skill 不拥有模型连接，也不替宿主智能体配置模型。Skill 内没有接口地址、模型名、API Key 或第二套密钥配置；宿主已有的模型配置继续由宿主使用。
 
-## 硬性规则
+## 最重要的边界
 
-- 必须把原始视频作为 `video_url` 发送给支持视频理解的模型；不能用抽帧、提取 WAV、RMS 音量或转写替代视频输入。
-- 不得把“已下载”“已核验”“准备发送”写成“模型已收到”。只认脚本 JSON 中的 `ok=true`、`video_sent=true` 和 `transport.input_type=video_url`。
-- 不能绕过登录、验证码、权限、过期链接或访问控制。拿不到原始视频就停止评分并说明原因。
-- 视频模型没有返回结果时，不给口语分数，不凭转写或文件元数据猜发音、语速和停顿。
-- 视频会被发送到百炼外部服务。处理候选人面试视频前，应确认用户有权这样传输。
+Skill 只能提供“把视频交给模型”的工具和契约，不能凭空改变一个只支持文本的运行时。宿主必须同时满足：
 
-## 配置
+1. 工具结果可以携带结构化多模态数据块，而不是只能返回字符串。
+2. 宿主模型的输入类型包含视频（例如 video/* 或 video/mp4）。
+3. 宿主格式化器会把视频数据块放进下一次模型请求；不能把它变成“文件路径”文字。
 
-脚本只从环境变量读取密钥，不在参数、日志或输出中打印密钥：
+如果宿主把工具结果序列化成普通 JSON/文字，或者当前模型不接受视频，就必须先接入对应运行时适配器。仅仅让智能体读到一个 .mp4 路径，不等于模型读到了视频。
 
-```powershell
-$env:DASHSCOPE_API_KEY = "你的百炼 API Key"
-```
+## 一次性接入方式
 
-默认模型是 `qwen3.5-omni-plus`。也可以设置 `VIDEO_MODEL_NAME`，或在命令中传 `--model`。默认接口地址是百炼兼容接口；如果使用业务空间专属地址，设置 `DASHSCOPE_BASE_URL`。
+### AgentScope
 
-## 必须执行的流程
+把本 Skill 的 scripts 目录放进宿主 Python 的可导入路径，在创建或初始化 Toolkit 时注册 ReadVideo：
+
+    from agentscope.tool import Toolkit
+    from agentscope_read_video import ReadVideo
+
+    # 新建 Toolkit 时：
+    toolkit = Toolkit(tools=[ReadVideo(), ...])
+
+    # 已有 Toolkit 时，在启动阶段执行一次：
+    # await toolkit.add_tool(ReadVideo())
+
+这段接入不需要填写模型名、接口地址或密钥。AgentScope 会继续使用原来传给 DashScopeChatModel 的配置；适配器把完整原始 MP4 放进 DataBlock，支持视频的模型格式化器再把它转换为模型需要的原始视频输入。
+
+### 其他智能体运行时
+
+使用 references/video-model-contract.md 定义的统一契约，将 read_video(file_path) 的结果映射成该运行时自己的原生视频内容块。映射时必须保留原始文件和 video/* MIME 类型。不要把 scripts/read_video_block.py 的 JSON 输出直接当作模型文字输入。
+
+如果其他运行时已经有“返回图片/音频/视频 DataBlock”的工具接口，直接实现同样的 read_video 工具即可；不需要新增一套模型配置。
+
+## 必须执行的工作流
 
 ### 1. 准备原始视频
 
-- 如果已经有本地 MP4/MOV/MKV/AVI 等视频，直接使用它，不经过本地媒体分析。
-- 如果记录里是 `bsurl.cn/v2/` 的 iTalent 短链，先运行本技能的短链解析脚本拿到真实视频：
+- 已经有本地 MP4、MOV、MKV、AVI、WEBM 或 M4V 时，直接使用原始文件。
+- 如果记录中是 iTalent 短链，先用随附脚本解析为本地原始视频：
 
-```text
-node "<skill-dir>/scripts/resolve_italent_video.mjs" "<原始链接>" "<输出视频路径>"
-```
+    node "<skill-dir>/scripts/resolve_italent_video.mjs" "<原始链接>" "<输出视频路径>"
 
-只有解析脚本明确输出 `ok: true` 且生成了视频文件，才进入下一步。该脚本只负责获取原始 MP4，不负责评价视频。
+只有脚本明确返回成功并生成了视频文件，才能继续。这个脚本只负责获取文件，不负责分析内容。
 
-### 2. 直接调用视频模型
+### 2. 调用宿主的 read_video
 
-对每条可评价视频分别调用：
+向宿主工具传入视频的绝对路径：
 
-```text
-python "<skill-dir>/scripts/send_video_to_model.py" "<视频绝对路径>" --prompt-file "<评估提示词文件>"
-```
+    read_video(file_path="<视频绝对路径>")
 
-也可以直接传提示词：
+成功结果必须包含一个结构化视频块，其核心形状是：
 
-```text
-python "<skill-dir>/scripts/send_video_to_model.py" "<视频绝对路径>" --prompt "请直接观看并听取视频，给出带时间戳的英语口语分析。"
-```
+    {
+      "type": "data",
+      "source": {
+        "type": "url",
+        "url": "file:///绝对路径/候选人.mp4",
+        "media_type": "video/mp4"
+      },
+      "name": "候选人.mp4"
+    }
 
-脚本传输策略如下，但两条都发送原始视频：
+这里的 file:// 只是宿主内部的本地文件引用。宿主的模型格式化器负责在发送请求时读取或转换它；不要把这个 URI 当成公网链接，也不要把它仅仅复制到提示词里。
 
-- 小文件：原始 MP4 编码为 Base64 Data URL，放入 `video_url.url`。
-- 大文件：调用百炼临时上传接口上传原始 MP4，再把返回的 `oss://` 视频地址放入 `video_url.url`，并带上服务要求的资源解析请求头。
+scripts/read_video_block.py 是没有特定运行时依赖时的标准契约检查器。它能验证并输出标准数据块，但如果宿主没有“结构化多模态工具结果”能力，单独运行它不会让文本模型获得视频能力。
 
-百炼临时视频 URL 有效期有限，只用于当前评估，不要把它当成长期文件链接。脚本不会调用 ffmpeg，也不会生成帧或 WAV 作为模型输入。
+### 3. 确认视频真的进入模型输入
 
-### 3. 检查脚本 JSON
+只能按下面的证据判断成功：
 
-只有类似下面的状态才可以继续：
+- 工具返回的是 DataBlock/原生视频块，不是只有路径的文字；
+- 宿主下一次模型请求保留了视频块，并转换成模型的原生视频字段（阿里兼容格式通常是 video_url）；
+- 模型返回了对该视频的实际理解结果。
 
-```json
-{
-  "ok": true,
-  "video_sent": true,
-  "transport": {
-    "input_type": "video_url",
-    "model_response_received": true
-  },
-  "model_response": {
-    "text": "模型对视频和音频的返回结果"
-  }
-}
-```
-
-如果出现 `missing_api_key`、`provider_http_error`、`upload_network_error`、`empty_model_response` 或其他错误，原样记录错误代码和原因，停止该条视频的能力评分。不要把错误状态改写成成功。
-
-完整字段定义见 [references/video-model-contract.md](references/video-model-contract.md)。
+“文件存在”“工具执行成功”“看到一个 MP4 路径”“生成了 JSON”都不能证明模型已经看过视频。若宿主没有把视频块继续转发，停止本条视频评分并报告宿主适配缺失。
 
 ### 4. 让视频模型输出可评分证据
 
-传给模型的提示词至少要求它：
+给宿主模型的评估提示至少要求：
 
 1. 直接理解视频中的画面和原始音频，不根据文件名猜测。
-2. 区分候选人、考官和其他声音；无法区分时明确说证据不足。
+2. 区分候选人、考官和其他声音；无法区分时明确说明证据不足。
 3. 给出可回指的时间戳或时间段。
-4. 转录听到的英语时保持原意；不确定的词用“不确定”标记，不补写。
+4. 转录听到的英语时保持原意；不确定的词标记为不确定，不补写。
 5. 分析持续表达、停顿功能、false start、自我纠正、重复、重音、节奏、连读、弱读、语调和可理解度。
 6. 把画面事实和口语能力分开，不能因外貌、性别、背景、设备音量或地域口音扣分。
 
 ## 口语评估输出
 
-基于 `model_response.text` 整理以下结构。没有视频模型成功结果的片段写“无法可靠评价”，不要填猜测分数：
+只有视频模型已经收到原始视频并返回结果时，才填写分数：
 
-```text
-【视频模型输入】
-- 视频文件/来源：
-- 视频模型：
-- 是否真正发送原始视频：是/否
-- 传输方式：inline_data_url / temporary_oss / remote_url
-- 模型是否返回结果：是/否
-- 输入失败原因（如有）：
+    【视频模型输入】
+    - 原始视频：
+    - 宿主视频工具：
+    - 是否返回原生视频块：是/否
+    - 宿主是否继续转发为视频模型输入：是/否/无法核验
+    - 模型是否返回视频理解结果：是/否
+    - 阻断原因（如有）：
 
-【视频与音频可评价性】
-- 候选人声音是否完整：
-- 是否能区分候选人与考官：
-- 画面或音频是否有遮挡、断音、严重噪声或多人重叠：
-- 可回指的时间戳：
-- 证据置信度：
+    【视频与音频可评价性】
+    - 候选人声音是否完整：
+    - 是否能区分候选人与考官：
+    - 画面或音频是否有遮挡、断音、严重噪声或多人重叠：
+    - 可回指的时间戳：
+    - 证据置信度：
 
-【英语口语评价】
-1. 流利与连贯
-- 建议分数：/9 或未评分
-- 具体表现：
-- 时间戳证据：
-- 训练建议：
+    【英语口语评价】
+    1. 流利与连贯
+    - 建议分数：/9 或未评分
+    - 具体表现：
+    - 时间戳证据：
+    - 训练建议：
 
-2. 词汇资源
-- 建议分数：/9 或未评分
-- 具体表现：
-- 原句/时间戳：
-- 训练建议：
+    2. 词汇资源
+    - 建议分数：/9 或未评分
+    - 具体表现：
+    - 原句/时间戳：
+    - 训练建议：
 
-3. 语法范围与准确性
-- 建议分数：/9 或未评分
-- 具体表现：
-- 原句/时间戳：
-- 修改建议：
-- 训练建议：
+    3. 语法范围与准确性
+    - 建议分数：/9 或未评分
+    - 具体表现：
+    - 原句/时间戳：
+    - 修改建议：
+    - 训练建议：
 
-4. 发音
-- 建议分数：/9 或未评分
-- 可理解度：
-- 单音、词尾和重音：
-- 句子重音、节奏、连读、弱读和语调：
-- 时间戳证据：
-- 训练建议：
+    4. 发音
+    - 建议分数：/9 或未评分
+    - 可理解度：
+    - 单音、词尾和重音：
+    - 句子重音、节奏、连读、弱读和语调：
+    - 时间戳证据：
+    - 训练建议：
 
-【最优先改进的三个问题】
-1. 问题；视频/音频证据；理解影响；练习方法；重复材料
-2. 问题；视频/音频证据；理解影响；练习方法；重复材料
-3. 问题；视频/音频证据；理解影响；练习方法；重复材料
+    【最优先改进的三个问题】
+    1. 问题；视频/音频证据；理解影响；练习方法；重复材料
+    2. 问题；视频/音频证据；理解影响；练习方法；重复材料
+    3. 问题；视频/音频证据；理解影响；练习方法；重复材料
 
-【最终结论】
-- 流利与连贯：
-- 词汇资源：
-- 语法范围与准确性：
-- 发音：
-- 四项平均分：仅在四项均可靠可评分时计算
-- 整体置信度：
-- 说明：这不是官方 IELTS 成绩。
-```
+    【最终结论】
+    - 流利与连贯：
+    - 词汇资源：
+    - 语法范围与准确性：
+    - 发音：
+    - 四项平均分：仅在四项均可靠可评分时计算
+    - 整体置信度：
+    - 说明：这不是官方 IELTS 成绩。
+
+## 硬性禁止事项
+
+- 不得用抽帧、提取 WAV、RMS 音量或转写替代原始视频输入来声称模型“看过视频”。
+- 不得在本 Skill 中新增或要求配置模型名、接口地址、API Key、上传地址或第二套密钥。
+- 不得把准备成功写成模型已收到；模型输入必须有宿主运行时证据。
+- 视频模型没有返回结果时，不给依赖真实画面、音频、发音或停顿的分数。
+- 不得绕过登录、权限、验证码、过期链接或访问控制。拿不到原始视频就停止。
+- 面试视频可能包含个人信息；发送到宿主已配置的外部模型前，应确认用户有权处理和传输该视频。
 
 ## 失败处理
 
-- 本地文件不存在、为空或扩展名不支持：记录 `video_not_found`、`empty_video` 或 `unsupported_video_type`，不评分。
-- 没有 `DASHSCOPE_API_KEY`：记录 `missing_api_key`，不能假装已发送。
-- 视频过大：不要自己抽帧；脚本会自动使用百炼临时 OSS 上传。上传失败就停止该条视频。
-- 视频模型接口返回 4xx/5xx 或空结果：记录服务端状态，相关片段标记“无法可靠评价”。
-- 只有文字转写而没有视频模型成功结果：只能转交文字版评估，不能给真实发音、真实停顿或画面相关结论。
+- 本地文件不存在、为空、是目录或扩展名不支持：报告 video_not_found、empty_video、path_is_directory 或 unsupported_video_type，不评分。
+- 宿主只返回文本路径或普通 JSON，未形成原生视频块：报告 host_multimodal_handoff_missing，不评分。
+- 宿主模型输入类型不含视频：报告 model_video_input_not_supported，不评分。
+- 视频块已生成但宿主没有把它放进下一次模型请求：报告 video_not_forwarded，不评分。
+- 只有文字转写而没有视频模型成功结果：可以单独做文字版分析，但不能给真实发音、真实停顿或画面相关结论。
